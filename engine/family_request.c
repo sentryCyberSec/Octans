@@ -5924,6 +5924,18 @@ static int is_sony_inzone_mouse_device_iface(const octans_hid_info_t *info) {
     return is_sony_inzone_mouse_iface(info);
 }
 
+/* The INZONE KBD-H75 publishes a vendor collection of exactly the same shape (MI_02,
+ * 65-byte reports on 0xFF00) but speaks its own protocol. A foreign template would spawn
+ * the same phantom card as it did for the Mouse-A, so it is kept out of the probe as well. */
+static int is_sony_inzone_kbd_h75_iface(const octans_hid_info_t *info) {
+    if (!info || info->is_bluetooth || info->is_system_exclusive) return 0;
+    if (info->vid != 0x054Cu || info->pid != 0x0FB0u) return 0;
+    if (info->interface_num != 2) return 0;
+    if (info->usage_page != 0xFF00u && info->usage_page != 0xFF90u) return 0;
+    if (info->input_len < 64u || info->output_len < 64u) return 0;
+    return 1;
+}
+
 int octans_proto_skip_generic_iface(const octans_hid_info_t *info) {
     /* Keep the F87ProV2D receiver on its official block read after a timeout. */
     return octans_proto_skip_generic(info->vid, info->pid) || is_eweadn_x23se(info) ||
@@ -5934,7 +5946,8 @@ int octans_proto_skip_generic_iface(const octans_hid_info_t *info) {
             * probed with a foreign template (MCHOSE V9 / Audio-MC / Razer PA): the mouse
             * answers such a request with a frame that one of those parsers happily reads as
             * a 1 % "charging" battery level, which would spawn a phantom card. */
-           is_sony_inzone_mouse_device_iface(info);
+           is_sony_inzone_mouse_device_iface(info) ||
+           is_sony_inzone_kbd_h75_iface(info);
 }
 
 int octans_proto_matches_iface(const proto_entry_t *e, const octans_hid_info_t *info) {

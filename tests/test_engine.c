@@ -10226,10 +10226,11 @@ static void test_sony_inzone_mouse_a(void) {
     ASSERT_EQ_INT(1, octans_proto_skip_generic_iface(&info));
 
     /* The INZONE KBD-H75 has a vendor collection of the same shape but speaks another
-     * protocol: it must stay discoverable. */
+     * protocol: it must not be probed with the MCHOSE / Razer templates either. */
     info.vid = 0x054Cu; info.pid = 0x0FB0u;
     info.usage_page = 0xFF00u; info.usage = 0x0001u;
-    ASSERT_EQ_INT(0, octans_proto_skip_generic_iface(&info));
+    info.interface_num = 2; info.input_len = 65u; info.output_len = 65u;
+    ASSERT_EQ_INT(1, octans_proto_skip_generic_iface(&info));
 
     /* The mouse's standard HID collections are not skipped. */
     info.vid = 0x054Cu; info.pid = 0x0FAFu;
