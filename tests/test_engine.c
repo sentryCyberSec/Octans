@@ -10033,7 +10033,10 @@ static void test_sony_inzone_mouse_a(void) {
     octans_reading_init(&r);
     ASSERT_EQ_INT(0, octans_proto_parse_sony_inzone_mouse(rep, sizeof(rep), 0x04A0u, &r));
     rep[4] = 0x01u;
-    rep[3] = 0x10u;
+    rep[3] = 0x10u; /* profile group 1, single packet: the official app accepts that */
+    octans_reading_init(&r);
+    ASSERT_EQ_INT(1, octans_proto_parse_sony_inzone_mouse(rep, sizeof(rep), 0x04A0u, &r));
+    rep[3] = 0x50u; /* profile group 5 does not exist */
     octans_reading_init(&r);
     ASSERT_EQ_INT(0, octans_proto_parse_sony_inzone_mouse(rep, sizeof(rep), 0x04A0u, &r));
     rep[3] = 0x01u; /* packet low nibble must be 0 for a single-packet answer */
@@ -10135,6 +10138,104 @@ static void test_sony_inzone_mouse_a(void) {
         ASSERT_EQ_INT(0, strcmp(wired->name, dongle->name));
         ASSERT_TRUE((wired->flags & PROTO_F_WIRED) != 0);
     }
+
+    /* ---- 7. Unsolicited notifications (0x99) carry the same payloads ---- */
+    uint8_t note[65];
+    memset(note, 0, sizeof(note));
+    note[0] = 0x00u; note[1] = 0x99u; note[3] = 0x00u; note[4] = 0x01u;
+
+    /* currentBattery (index 3) */
+    note[2] = 0x03u;
+    note[5] = 0x01u;
+    octans_reading_init(&r);
+    ASSERT_EQ_INT(1, octans_proto_parse_sony_inzone_mouse_notify(note, sizeof(note), &r));
+    ASSERT_EQ_INT(50, r.battery_percent);
+    ASSERT_EQ_INT(1, r.is_estimated);
+    ASSERT_EQ_INT(OCTANS_PWR_DISCHARGING, r.power_state);
+    ASSERT_EQ_INT(1, r.valid);
+
+    /* The bare 64-byte payload must parse identically. */
+    octans_reading_init(&r);
+    ASSERT_EQ_INT(1, octans_proto_parse_sony_inzone_mouse_notify(note + 1, 64u, &r));
+    ASSERT_EQ_INT(50, r.battery_percent);
+
+    /* An invalid level is never a battery level. */
+    note[5] = 0x07u;
+    octans_reading_init(&r);
+    ASSERT_EQ_INT(0, octans_proto_parse_sony_inzone_mouse_notify(note, sizeof(note), &r));
+    ASSERT_EQ_INT(0, r.valid);
+    ASSERT_EQ_INT(-1, r.battery_percent);
+
+    /* chargeStatus (index 2) */
+    note[2] = 0x02u;
+    note[5] = 0x01u;
+    octans_reading_init(&r);
+    ASSERT_EQ_INT(1, octans_proto_parse_sony_inzone_mouse_notify(note, sizeof(note), &r));
+    ASSERT_EQ_INT(OCTANS_PWR_CHARGING, r.power_state);
+    note[5] = 0x00u;
+    octans_reading_init(&r);
+    ASSERT_EQ_INT(1, octans_proto_parse_sony_inzone_mouse_notify(note, sizeof(note), &r));
+    ASSERT_EQ_INT(OCTANS_PWR_DISCHARGING, r.power_state);
+    note[5] = 0x02u; /* only 0 / 1 exist */
+    octans_reading_init(&r);
+    ASSERT_EQ_INT(0, octans_proto_parse_sony_inzone_mouse_notify(note, sizeof(note), &r));
+
+    /* wirelessStatus (index 1): 1 = linked, 0 = disconnected */
+    note[2] = 0x01u;
+    note[5] = 0x01u;
+    octans_reading_init(&r);
+    ASSERT_EQ_INT(1, octans_proto_parse_sony_inzone_mouse_notify(note, sizeof(note), &r));
+    ASSERT_EQ_INT(1, r.link_online);
+    ASSERT_EQ_INT(0, r.offline);
+    note[5] = 0x00u;
+    octans_reading_init(&r);
+    ASSERT_EQ_INT(1, octans_proto_parse_sony_inzone_mouse_notify(note, sizeof(note), &r));
+    ASSERT_EQ_INT(0, r.link_online);
+    ASSERT_EQ_INT(1, r.offline);
+    ASSERT_EQ_INT(OCTANS_PWR_OFFLINE, r.power_state);
+
+    /* A GET answer is never a notification and vice versa. */
+    note[1] = 0xA0u;
+    octans_reading_init(&r);
+    ASSERT_EQ_INT(0, octans_proto_parse_sony_inzone_mouse_notify(note, sizeof(note), &r));
+    note[1] = 0x99u;
+    note[4] = 0x02u; /* wrong payload length */
+    octans_reading_init(&r);
+    ASSERT_EQ_INT(0, octans_proto_parse_sony_inzone_mouse_notify(note, sizeof(note), &r));
+    octans_reading_init(&r);
+    ASSERT_EQ_INT(0, octans_proto_parse_sony_inzone_mouse_notify(NULL, 0u, &r));
+
+    /* ---- 8. The device refuses a request (0xEC 0xFA) -> no battery level ---- */
+    memset(rep, 0, sizeof(rep));
+    rep[0] = 0x00u; rep[1] = 0xA0u; rep[2] = 0x04u; rep[3] = 0x00u; rep[4] = 0x03u;
+    rep[5] = 0xECu; rep[6] = 0xFAu; rep[7] = 0x01u;
+    octans_reading_init(&r);
+    ASSERT_EQ_INT(0, octans_proto_parse_sony_inzone_mouse(rep, sizeof(rep), 0x04A0u, &r));
+    ASSERT_EQ_INT(0, r.valid);
+    ASSERT_EQ_INT(-1, r.battery_percent);
+
+    /* ---- 9. Broad scan must never probe the Mouse-A collection ---- */
+    memset(&info, 0, sizeof(info));
+    info.vid = 0x054Cu; info.pid = 0x0FAFu;
+    info.usage_page = 0xFF90u; info.usage = 0xFF00u;
+    info.interface_num = 2; info.input_len = 65u; info.output_len = 65u;
+    /* The collection answers "Protocol A" only: a foreign template (MCHOSE V9 / Audio-MC)
+     * would read its answer as a 1 % "charging" level and spawn a phantom card. */
+    ASSERT_EQ_INT(1, octans_proto_skip_generic_iface(&info));
+    info.pid = 0x0FAEu; /* the mouse on its cable */
+    ASSERT_EQ_INT(1, octans_proto_skip_generic_iface(&info));
+
+    /* The INZONE KBD-H75 has a vendor collection of the same shape but speaks another
+     * protocol: it must stay discoverable. */
+    info.vid = 0x054Cu; info.pid = 0x0FB0u;
+    info.usage_page = 0xFF00u; info.usage = 0x0001u;
+    ASSERT_EQ_INT(0, octans_proto_skip_generic_iface(&info));
+
+    /* The mouse's standard HID collections are not skipped. */
+    info.vid = 0x054Cu; info.pid = 0x0FAFu;
+    info.usage_page = 0x0001u; info.usage = 0x0002u; info.interface_num = 0;
+    info.input_len = 9u; info.output_len = 0u;
+    ASSERT_EQ_INT(0, octans_proto_skip_generic_iface(&info));
 }
 
 int main(void) {

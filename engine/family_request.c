@@ -3282,6 +3282,22 @@ void octans_proto_build_sony_inzone_mouse(uint8_t out65[65], uint16_t cmd16) {
     out65[4] = 0x00u;                                  /* Length = 0 (GET) */
 }
 
+/* The INZONE Mouse-A reports four coarse levels (0 = low .. 3 = high). Sony's own apps
+ * render them as 20% / 50% / 70% / 100% (the same buckets drive their batteryHoriz020 /
+ * batteryHoriz050 / batteryHoriz070 / batteryFull artwork), so the tray matches the vendor
+ * app instead of inventing a finer scale. */
+static const int kSonyInzoneMousePct[4] = { 20, 50, 70, 100 };
+
+static int sony_inzone_mouse_apply_level(uint8_t lvl, octans_proto_reading_t *out) {
+    if (lvl > 3u) return 0;
+    out->battery_percent = (int8_t)kSonyInzoneMousePct[lvl];
+    out->is_estimated = 1;  /* the device only reports 4 levels */
+    if (out->power_state != OCTANS_PWR_CHARGING && out->power_state != OCTANS_PWR_FULL)
+        out->power_state = OCTANS_PWR_DISCHARGING;
+    out->valid = 1;
+    return 1;
+}
+
 int octans_proto_parse_sony_inzone_mouse(const uint8_t *buf, size_t len,
                                          uint16_t expect_cmd16,
                                          octans_proto_reading_t *out) {
@@ -3298,23 +3314,16 @@ int octans_proto_parse_sony_inzone_mouse(const uint8_t *buf, size_t len,
     if (n < 5u) return 0;
     if (d[0] != 0xA0u) return 0;                                   /* only GET replies */
     if (d[1] != (uint8_t)((expect_cmd16 >> 8) & 0xFFu)) return 0;  /* index must echo */
-    if (d[2] != 0x00u) return 0;                                  /* single-packet reply only */
+    /* Single packet answers only: the low nibble of the packet byte is the packet index
+     * (0) and the high nibble selects the profile group (1..4, 0 = not grouped). */
+    if ((d[2] & 0x0Fu) != 0u) return 0;
+    if ((d[2] >> 4) > 4u) return 0;
+    if (n >= 7u && d[3] == 3u && d[4] == 0xECu && d[5] == 0xFAu) return 0; /* refused */
     if (d[3] != 1u) return 0;                                     /* payload length */
 
     switch (expect_cmd16) {
-    case 0x04A0u: {  /* GET_CURRENT_BATTERY_INFO: 4 coarse steps (0=Low .. 3=High). */
-        /* Official INZONE Hub for Web renders these four levels as 20% / 50% / 70% / 100%
-         * (the same buckets drive its batteryHoriz020/050/070 and batteryFull artwork),
-         * so the tray shows exactly what the vendor app shows. */
-        static const int kPct[4] = { 20, 50, 70, 100 };
-        if (d[4] > 3u) return 0;
-        out->battery_percent = (int8_t)kPct[d[4]];
-        out->is_estimated = 1;  /* the device only reports 4 levels */
-        if (out->power_state != OCTANS_PWR_CHARGING && out->power_state != OCTANS_PWR_FULL)
-            out->power_state = OCTANS_PWR_DISCHARGING;
-        out->valid = 1;
-        return 1;
-    }
+    case 0x04A0u:  /* GET_CURRENT_BATTERY_INFO: 4 coarse steps (0=Low .. 3=High). */
+        return sony_inzone_mouse_apply_level(d[4], out);
     case 0x09A0u: {  /* GET_CHARGE_STATUS: 0 = not charging, 1 = charging. */
         if (d[4] > 1u) return 0;
         if (d[4]) out->power_state = OCTANS_PWR_CHARGING;
@@ -3336,6 +3345,46 @@ int octans_proto_parse_sony_inzone_mouse(const uint8_t *buf, size_t len,
         }
         return 0;
     }
+    default:
+        return 0;
+    }
+}
+
+/* Unsolicited notification (NOTIFY = 0x99). The mouse pushes the battery level, the charge
+ * state and the RF link on its own, so a level that arrives as a notification must not be
+ * thrown away. The notification indices differ from the GET indices:
+ * 1 = wireless status, 2 = charge status, 3 = current battery. */
+int octans_proto_parse_sony_inzone_mouse_notify(const uint8_t *buf, size_t len,
+                                                octans_proto_reading_t *out) {
+    if (!buf || !out) return 0;
+    const uint8_t *d = buf;
+    size_t n = len;
+    if (n == 65u && buf[0] == 0x00u && buf[1] == 0x99u) { d = buf + 1; n = 64u; }
+    if (n < 5u) return 0;
+    if (d[0] != 0x99u) return 0;            /* NOTIFY only */
+    if ((d[2] & 0x0Fu) != 0u) return 0;     /* single packet */
+    if ((d[2] >> 4) > 4u) return 0;         /* profile group 1..4 */
+    if (d[3] != 1u) return 0;               /* payload length */
+
+    switch (d[1]) {
+    case 0x01u:  /* wireless status: 1 = linked, 0 = disconnected */
+        if (d[4]) {
+            out->link_online = 1;
+            out->offline = 0;
+            out->asleep = 0;
+        } else {
+            out->link_online = 0;
+            out->offline = 1;
+            out->power_state = OCTANS_PWR_OFFLINE;
+        }
+        return 1;
+    case 0x02u:  /* charge status: 0 = not charging, 1 = charging */
+        if (d[4] > 1u) return 0;
+        if (d[4]) out->power_state = OCTANS_PWR_CHARGING;
+        else out->power_state = (out->battery_percent >= 100) ? OCTANS_PWR_FULL : OCTANS_PWR_DISCHARGING;
+        return 1;
+    case 0x03u:  /* current battery: 0..3 */
+        return sony_inzone_mouse_apply_level(d[4], out);
     default:
         return 0;
     }
@@ -5804,14 +5853,6 @@ static int is_bytech_wired_no_power_010c(const octans_hid_info_t *info) {
            wstr_contains_ascii_nocase(info->manufacturer, "leobog");
 }
 
-int octans_proto_skip_generic_iface(const octans_hid_info_t *info) {
-    /* Keep the F87ProV2D receiver on its official block read after a timeout. */
-    return octans_proto_skip_generic(info->vid, info->pid) || is_eweadn_x23se(info) ||
-           is_eweadn_s9(info) || octans_proto_is_barracuda_dongle(info) ||
-           is_cherry_mw5500(info) || octans_proto_is_aula_f87v2d_dongle(info) ||
-           is_bytech_wired_no_power_010c(info);
-}
-
 static int has_exact_proto_match(const octans_hid_info_t *cand) {
     if (!cand) return 0;
     for (size_t q = 0; q < g_protocols_count; ++q) {
@@ -5872,6 +5913,28 @@ static int is_sony_inzone_mouse_iface(const octans_hid_info_t *info) {
     if (info->input_len != 64u && info->input_len != 65u) return 0;
     if (info->output_len != 64u && info->output_len != 65u) return 0;
     return 1;
+}
+
+/* The Mouse-A collection itself: the mouse on its USB cable (054C:0FAE) or the 2.4G dongle
+ * (054C:0FAF), which forwards the mouse's answers. */
+static int is_sony_inzone_mouse_device_iface(const octans_hid_info_t *info) {
+    if (!info) return 0;
+    if (info->vid != 0x054Cu) return 0;
+    if (info->pid != 0x0FAEu && info->pid != 0x0FAFu) return 0;
+    return is_sony_inzone_mouse_iface(info);
+}
+
+int octans_proto_skip_generic_iface(const octans_hid_info_t *info) {
+    /* Keep the F87ProV2D receiver on its official block read after a timeout. */
+    return octans_proto_skip_generic(info->vid, info->pid) || is_eweadn_x23se(info) ||
+           is_eweadn_s9(info) || octans_proto_is_barracuda_dongle(info) ||
+           is_cherry_mw5500(info) || octans_proto_is_aula_f87v2d_dongle(info) ||
+           is_bytech_wired_no_power_010c(info) ||
+           /* The Mouse-A answers "Protocol A" GETs on its own collection. It must never be
+            * probed with a foreign template (MCHOSE V9 / Audio-MC / Razer PA): the mouse
+            * answers such a request with a frame that one of those parsers happily reads as
+            * a 1 % "charging" battery level, which would spawn a phantom card. */
+           is_sony_inzone_mouse_device_iface(info);
 }
 
 int octans_proto_matches_iface(const proto_entry_t *e, const octans_hid_info_t *info) {
@@ -7045,19 +7108,33 @@ static int query_8bitdo_retro87(octans_hid_dev_t *dev, int dongle, octans_proto_
 
 /* ---- Sony INZONE Mouse-A (MSE-G500) live queries ---- */
 
-static int parse_sony_inzone_mouse_reply(const uint8_t *buf, size_t len, void *ctx,
-                                         octans_proto_reading_t *out) {
-    uint16_t cmd = ctx ? *(const uint16_t *)ctx : 0u;
-    return octans_proto_parse_sony_inzone_mouse(buf, len, cmd, out);
+/* Read the frames that are already queued and keep the notifications among them: the mouse
+ * pushes the battery level on its own, so a queued notification is the freshest level there
+ * is. Everything else is dropped so it cannot be mistaken for the answer. */
+static void sony_inzone_mouse_drain_notifications(octans_hid_dev_t *dev,
+                                                   octans_proto_reading_t *out) {
+    uint8_t resp[128];
+    for (int i = 0; i < 8; ++i) {
+        int n = octans_hid_read_input(dev, resp, sizeof(resp), 8);
+        if (n <= 0) break;
+        (void)octans_proto_parse_sony_inzone_mouse_notify(resp, (size_t)n, out);
+    }
 }
 
 /* "Protocol A" GET exchange on the MI_02 vendor collection. The device answers on the
  * interrupt-in pipe, so the reply is read with ReadFile after the output report was sent.
  * Windows exposes the collection either as a 65-byte report (report ID byte first) or as
- * a bare 64-byte payload; both are handled. */
+ * a bare 64-byte payload; both are handled.
+ *
+ * Besides the answer to the pending request the mouse also pushes notifications (0x99) for
+ * the battery level, the charge state and the RF link. Those are applied as well, so a level
+ * that only arrives as a notification is not lost. The output report is the transport the
+ * official app uses; a dongle build that only listens on the interrupt-out pipe is covered by
+ * the WriteFile fallback. */
 static int sony_inzone_mouse_get(octans_hid_dev_t *dev, size_t olen, uint16_t cmd,
-                                 octans_proto_reading_t *out) {
-    uint8_t frame[65], req[65];
+                                 octans_proto_reading_t *out, int tries, uint32_t tms,
+                                 int allow_intr, int debug_log) {
+    uint8_t frame[65], req[65], resp[128];
     uint16_t expect = cmd;
     octans_proto_build_sony_inzone_mouse(frame, cmd);
     if (olen > sizeof(req)) olen = sizeof(req);
@@ -7065,8 +7142,30 @@ static int sony_inzone_mouse_get(octans_hid_dev_t *dev, size_t olen, uint16_t cm
     /* The report ID byte only exists when the collection reports 65-byte reports. */
     size_t doff = (olen >= 65u) ? 1u : 0u;
     memcpy(req + doff, frame + 1u, olen - doff);
-    return hid_query_tx_ctx(dev, 0, req, olen, 3, 220u, 5,
-                            parse_sony_inzone_mouse_reply, &expect, out);
+
+    /* A notification that is still queued must not be mistaken for the answer. */
+    sony_inzone_mouse_drain_notifications(dev, out);
+
+    for (int attempt = 0; attempt < (allow_intr ? 2 : 1); ++attempt) {
+        int sent = (attempt == 0) ? octans_hid_write_output(dev, req, olen)
+                                  : hid_write_intr_or_out(dev, req, olen);
+        if (sent != 0) continue;
+        int reads = (attempt == 0) ? tries : (tries > 2 ? 2 : 1);
+        for (int i = 0; i < reads; ++i) {
+            int n = octans_hid_read_input(dev, resp, sizeof(resp), tms);
+            if (n <= 0) continue;
+            if (debug_log && n >= 5) {
+                fprintf(stderr, "[octans] sony mouse: %d byte(s) %02X %02X %02X %02X %02X\n",
+                        n, resp[0], resp[1], resp[2], resp[3], resp[4]);
+            }
+            if (octans_proto_parse_sony_inzone_mouse_notify(resp, (size_t)n, out)) continue;
+            if (octans_proto_parse_sony_inzone_mouse(resp, (size_t)n, expect, out)) return 1;
+        }
+    }
+    if (debug_log) {
+        fprintf(stderr, "[octans] sony mouse: GET 0x%04X was not answered\n", (unsigned)cmd);
+    }
+    return 0;
 }
 
 /* The official INZONE Hub reads the RF link state only on the 2.4G dongle: the mouse on
@@ -7074,18 +7173,27 @@ static int sony_inzone_mouse_get(octans_hid_dev_t *dev, size_t olen, uint16_t cm
  * never treat the link state as "offline". A failed RF query is not fatal (the official app
  * falls back to "disconnected" and keeps polling the battery), so only a confirmed 0xDD
  * stops the query. */
-static int query_sony_inzone_mouse(octans_hid_dev_t *dev, int wireless, octans_proto_reading_t *out) {
+static int query_sony_inzone_mouse(octans_hid_dev_t *dev, int wireless,
+                                   octans_proto_reading_t *out, int debug_log) {
     size_t olen = (dev->output_len >= 65u) ? 65u : 64u;
+    int have_level = 0;
 
     if (wireless) {
-        if (sony_inzone_mouse_get(dev, olen, 0x03A0u, out) && out->offline) {
+        int got = sony_inzone_mouse_get(dev, olen, 0x03A0u, out, 2, 250u, 0, debug_log);
+        if (got && out->offline) {
             return 1;  /* mouse powered off / out of range: never show a stale level */
         }
     }
-    if (!sony_inzone_mouse_get(dev, olen, 0x04A0u, out)) return 0;
-    /* The charge flag refines the power state of the level we just read. */
-    (void)sony_inzone_mouse_get(dev, olen, 0x09A0u, out);
-    return 1;
+    if (sony_inzone_mouse_get(dev, olen, 0x04A0u, out, 3, 300u, 1, debug_log)) {
+        have_level = 1;
+    } else if (out->battery_percent >= 0) {
+        have_level = 1;  /* the level arrived as a notification instead of an answer */
+    }
+    if (have_level) {
+        /* The charge flag refines the power state of the level we just read. */
+        (void)sony_inzone_mouse_get(dev, olen, 0x09A0u, out, 2, 250u, 0, debug_log);
+    }
+    return have_level;
 }
 
 /* Base stations answer 02 02 [len] [value]; status 01 means the command was refused. */
@@ -9692,7 +9800,7 @@ static int run_feature_or_output_live(const proto_entry_t *e,
         } else if (e->variant == VAR_INDEP_SONY_INZONE_MOUSE_A &&
                    (dev.output_len == 64u || dev.output_len == 65u) &&
                    (dev.input_len == 64u || dev.input_len == 65u) && dev.can_read) {
-            ok = query_sony_inzone_mouse(&dev, e->conn == OCTANS_CONN_DONGLE_24G, out);
+            ok = query_sony_inzone_mouse(&dev, e->conn == OCTANS_CONN_DONGLE_24G, out, debug_log);
         } else if (e->variant == VAR_INDEP_DARKRIM_SHADOW && dev.output_len >= 64u && dev.can_read) {
             static const uint8_t dr_cmd[13] = {
                 0xFE, 0x03, 0x10, 0x00, 0x01, 0x00, 0x01, 0x02, 0x00, 0x01, 0x00, 0x9B, 0x15

@@ -262,6 +262,11 @@ void octans_proto_build_sony_inzone_mouse(uint8_t out65[65], uint16_t cmd16);
 int octans_proto_parse_sony_inzone_mouse(const uint8_t *buf, size_t len,
                                          uint16_t expect_cmd16,
                                          octans_proto_reading_t *out);
+/** Sony INZONE Mouse-A "Protocol A": parse one unsolicited notification (0x99).
+ *  The mouse pushes the RF link (index 1), the charge state (index 2) and the battery
+ *  level (index 3) on its own; those frames carry the same payload as the GET answers. */
+int octans_proto_parse_sony_inzone_mouse_notify(const uint8_t *buf, size_t len,
+                                                octans_proto_reading_t *out);
 int octans_proto_parse_sony_pulse3d(const uint8_t *buf, size_t len, octans_proto_reading_t *out);
 void octans_proto_build_epos_h3pro(int is_wired, uint8_t out107[107]);
 int octans_proto_parse_epos_h3pro(const uint8_t *buf, size_t len, int is_wired, octans_proto_reading_t *out);
