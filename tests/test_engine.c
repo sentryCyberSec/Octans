@@ -9908,6 +9908,235 @@ static void test_misiom_m720_and_atk_a9pro(void) {
     ASSERT_EQ_INT(100, r.battery_percent);
 }
 
+/* Sony INZONE Mouse-A (MSE-G500) — "Protocol A".
+ *
+ * Evidence: Sony's own "INZONE Hub for Web" WebHID app (inzone-hub-for-web.sony.net)
+ * and the official INZONE Hub (INZONEHub.dll) protocol reference.
+ * Wire frame (65 bytes, report ID 0x00):
+ *   [0] Report ID 0x00, [1] Command (0xA0 GET / 0x20 SET / 0x99 NOTIFY),
+ *   [2] Index, [3] Packet, [4] Length, [5..] Payload.
+ * Commands: GET_WIRELESS_MOUSE_STATUS 0x03A0, GET_CURRENT_BATTERY_INFO 0x04A0,
+ *           GET_CHARGE_STATUS 0x09A0.
+ * Battery level 0..3 -> 20/50/70/100 % (the buckets the official app renders),
+ * RF status 0xCC linked / 0xDD disconnected, charge status 0 not charging / 1 charging. */
+static void test_sony_inzone_mouse_a(void) {
+    octans_proto_reading_t r;
+    octans_hid_info_t info;
+    uint8_t req[65];
+    uint8_t rep[65];
+
+    /* ---- 1. Builder: the 65-byte "Protocol A" GET frame ---- */
+    octans_proto_build_sony_inzone_mouse(req, 0x04A0u);
+    ASSERT_EQ_INT(0x00, req[0]); /* report ID */
+    ASSERT_EQ_INT(0xA0, req[1]); /* Command = GET */
+    ASSERT_EQ_INT(0x04, req[2]); /* Index */
+    ASSERT_EQ_INT(0x00, req[3]); /* Packet */
+    ASSERT_EQ_INT(0x00, req[4]); /* Length */
+    for (size_t i = 5u; i < sizeof(req); ++i) ASSERT_EQ_INT(0, req[i]);
+    octans_proto_build_sony_inzone_mouse(req, 0x03A0u);
+    ASSERT_EQ_INT(0x03, req[2]);
+    octans_proto_build_sony_inzone_mouse(req, 0x09A0u);
+    ASSERT_EQ_INT(0x09, req[2]);
+
+    /* ---- 2. Battery level -> percent (65B report incl. report ID) ---- */
+    memset(rep, 0, sizeof(rep));
+    rep[0] = 0x00u; rep[1] = 0xA0u; rep[2] = 0x04u; rep[3] = 0x00u; rep[4] = 0x01u;
+    static const int kExpectPct[4] = { 20, 50, 70, 100 };
+    for (uint8_t lvl = 0u; lvl < 4u; ++lvl) {
+        rep[5] = lvl;
+        octans_reading_init(&r);
+        ASSERT_EQ_INT(1, octans_proto_parse_sony_inzone_mouse(rep, sizeof(rep), 0x04A0u, &r));
+        ASSERT_EQ_INT(kExpectPct[lvl], r.battery_percent);
+        ASSERT_EQ_INT(OCTANS_PWR_DISCHARGING, r.power_state);
+        ASSERT_EQ_INT(1, r.is_estimated); /* only 4 coarse steps are reported */
+        ASSERT_EQ_INT(1, r.valid);
+    }
+
+    /* The bare 64-byte payload (report ID stripped) must parse identically. */
+    rep[5] = 0x02u;
+    octans_reading_init(&r);
+    ASSERT_EQ_INT(1, octans_proto_parse_sony_inzone_mouse(rep + 1, 64u, 0x04A0u, &r));
+    ASSERT_EQ_INT(70, r.battery_percent);
+    ASSERT_EQ_INT(1, r.valid);
+
+    /* ---- 3. Charge status refines the power state ---- */
+    uint8_t charge[65];
+    memset(charge, 0, sizeof(charge));
+    charge[0] = 0x00u; charge[1] = 0xA0u; charge[2] = 0x09u; charge[3] = 0x00u; charge[4] = 0x01u;
+    charge[5] = 0x01u; /* charging */
+    octans_reading_init(&r);
+    ASSERT_EQ_INT(1, octans_proto_parse_sony_inzone_mouse(rep, sizeof(rep), 0x04A0u, &r));
+    ASSERT_EQ_INT(1, octans_proto_parse_sony_inzone_mouse(charge, sizeof(charge), 0x09A0u, &r));
+    ASSERT_EQ_INT(OCTANS_PWR_CHARGING, r.power_state);
+    ASSERT_EQ_INT(70, r.battery_percent);
+
+    /* Not charging at the top level = full. */
+    charge[5] = 0x00u;
+    rep[5] = 0x03u; /* level 3 = 100 % */
+    octans_reading_init(&r);
+    ASSERT_EQ_INT(1, octans_proto_parse_sony_inzone_mouse(rep, sizeof(rep), 0x04A0u, &r));
+    ASSERT_EQ_INT(100, r.battery_percent);
+    ASSERT_EQ_INT(1, octans_proto_parse_sony_inzone_mouse(charge, sizeof(charge), 0x09A0u, &r));
+    ASSERT_EQ_INT(OCTANS_PWR_FULL, r.power_state);
+
+    /* Not charging below the top level keeps discharging. */
+    rep[5] = 0x01u;
+    octans_reading_init(&r);
+    ASSERT_EQ_INT(1, octans_proto_parse_sony_inzone_mouse(rep, sizeof(rep), 0x04A0u, &r));
+    ASSERT_EQ_INT(1, octans_proto_parse_sony_inzone_mouse(charge, sizeof(charge), 0x09A0u, &r));
+    ASSERT_EQ_INT(OCTANS_PWR_DISCHARGING, r.power_state);
+
+    /* ---- 4. RF link state (2.4G dongle only) ---- */
+    uint8_t rf[65];
+    memset(rf, 0, sizeof(rf));
+    rf[0] = 0x00u; rf[1] = 0xA0u; rf[2] = 0x03u; rf[3] = 0x00u; rf[4] = 0x01u;
+    rf[5] = 0xCCu; /* linked */
+    octans_reading_init(&r);
+    ASSERT_EQ_INT(1, octans_proto_parse_sony_inzone_mouse(rf, sizeof(rf), 0x03A0u, &r));
+    ASSERT_EQ_INT(1, r.link_online);
+    ASSERT_EQ_INT(0, r.offline);
+
+    rf[5] = 0xDDu; /* mouse off / out of range */
+    octans_reading_init(&r);
+    ASSERT_EQ_INT(1, octans_proto_parse_sony_inzone_mouse(rf, sizeof(rf), 0x03A0u, &r));
+    ASSERT_EQ_INT(1, r.offline);
+    ASSERT_EQ_INT(OCTANS_PWR_OFFLINE, r.power_state);
+    ASSERT_EQ_INT(0, r.link_online);
+    ASSERT_EQ_INT(0, r.valid); /* never a fake battery level */
+
+    /* ---- 5. Strict validation: nothing else may be read as a battery level ---- */
+    /* Invalid level (>3) is rejected instead of showing 0 %. */
+    octans_reading_init(&r);
+    rep[5] = 0x04u;
+    ASSERT_EQ_INT(0, octans_proto_parse_sony_inzone_mouse(rep, sizeof(rep), 0x04A0u, &r));
+    ASSERT_EQ_INT(0, r.valid);
+    ASSERT_EQ_INT(-1, r.battery_percent);
+
+    /* Wrong index echo (reply of another pending command). */
+    rep[5] = 0x02u;
+    rep[2] = 0x03u;
+    octans_reading_init(&r);
+    ASSERT_EQ_INT(0, octans_proto_parse_sony_inzone_mouse(rep, sizeof(rep), 0x04A0u, &r));
+    ASSERT_EQ_INT(0, r.valid);
+    rep[2] = 0x04u;
+
+    /* NOTIFY (0x99) and SET (0x20) frames are never a GET answer. */
+    rep[1] = 0x99u;
+    octans_reading_init(&r);
+    ASSERT_EQ_INT(0, octans_proto_parse_sony_inzone_mouse(rep, sizeof(rep), 0x04A0u, &r));
+    rep[1] = 0x20u;
+    ASSERT_EQ_INT(0, octans_proto_parse_sony_inzone_mouse(rep, sizeof(rep), 0x04A0u, &r));
+    rep[1] = 0xA0u;
+
+    /* Wrong payload length and profile packet byte. */
+    rep[4] = 0x00u;
+    octans_reading_init(&r);
+    ASSERT_EQ_INT(0, octans_proto_parse_sony_inzone_mouse(rep, sizeof(rep), 0x04A0u, &r));
+    rep[4] = 0x01u;
+    rep[3] = 0x10u;
+    octans_reading_init(&r);
+    ASSERT_EQ_INT(0, octans_proto_parse_sony_inzone_mouse(rep, sizeof(rep), 0x04A0u, &r));
+    rep[3] = 0x01u; /* packet low nibble must be 0 for a single-packet answer */
+    octans_reading_init(&r);
+    ASSERT_EQ_INT(0, octans_proto_parse_sony_inzone_mouse(rep, sizeof(rep), 0x04A0u, &r));
+    rep[3] = 0x00u;
+
+    /* Truncated frame, NULL buffer and an unsupported command id. */
+    octans_reading_init(&r);
+    ASSERT_EQ_INT(0, octans_proto_parse_sony_inzone_mouse(rep, 4u, 0x04A0u, &r));
+    ASSERT_EQ_INT(0, octans_proto_parse_sony_inzone_mouse(NULL, 0u, 0x04A0u, &r));
+    ASSERT_EQ_INT(0, octans_proto_parse_sony_inzone_mouse(rep, sizeof(rep), 0x00A0u, &r));
+    ASSERT_EQ_INT(0, r.valid);
+
+    /* ---- 6. Interface matching: only the MI_02 Protocol A collection ---- */
+    memset(&info, 0, sizeof(info));
+    info.vid = 0x054Cu; info.pid = 0x0FAFu; /* 2.4G dongle */
+    info.usage_page = 0xFF00u; info.usage = 0x0001u;
+    info.interface_num = 2; info.input_len = 65u; info.output_len = 65u;
+    ASSERT_EQ_INT((int)VAR_INDEP_SONY_INZONE_MOUSE_A, first_matching_variant_two_pass(&info));
+
+    /* Firmware revisions publish the collection on 0xFF90 / 0xFF04 as well. */
+    info.usage_page = 0xFF90u;
+    ASSERT_EQ_INT((int)VAR_INDEP_SONY_INZONE_MOUSE_A, first_matching_variant_two_pass(&info));
+    info.usage_page = 0xFF04u;
+    ASSERT_EQ_INT((int)VAR_INDEP_SONY_INZONE_MOUSE_A, first_matching_variant_two_pass(&info));
+
+    /* 64-byte reports (descriptor reports N, Win32 expects N) are accepted too. */
+    info.usage_page = 0xFF00u; info.input_len = 64u; info.output_len = 64u;
+    ASSERT_EQ_INT((int)VAR_INDEP_SONY_INZONE_MOUSE_A, first_matching_variant_two_pass(&info));
+
+    /* The wired mouse row (054C:0FAE) matches its own collection. */
+    info.pid = 0x0FAEu;
+    info.input_len = 65u; info.output_len = 65u;
+    ASSERT_EQ_INT((int)VAR_INDEP_SONY_INZONE_MOUSE_A, first_matching_variant_two_pass(&info));
+
+    /* Negative: standard mouse / keyboard sibling collections (UP 0x0001 / 0x0002). */
+    info.usage_page = 0x0001u; info.usage = 0x0002u; info.interface_num = 0;
+    ASSERT_TRUE(first_matching_variant_two_pass(&info) != (int)VAR_INDEP_SONY_INZONE_MOUSE_A);
+
+    /* Negative: a different interface of the same device. */
+    info.usage_page = 0xFF00u; info.usage = 0x0001u; info.interface_num = 1;
+    ASSERT_TRUE(first_matching_variant_two_pass(&info) != (int)VAR_INDEP_SONY_INZONE_MOUSE_A);
+    info.interface_num = 2;
+
+    /* Negative: report lengths that do not belong to Protocol A. */
+    info.input_len = 32u;
+    ASSERT_TRUE(first_matching_variant_two_pass(&info) != (int)VAR_INDEP_SONY_INZONE_MOUSE_A);
+    info.input_len = 65u; info.output_len = 32u;
+    ASSERT_TRUE(first_matching_variant_two_pass(&info) != (int)VAR_INDEP_SONY_INZONE_MOUSE_A);
+    info.output_len = 65u;
+
+    /* Negative: Bluetooth and system-exclusive collections are unusable. */
+    info.is_bluetooth = 1;
+    ASSERT_TRUE(first_matching_variant_two_pass(&info) != (int)VAR_INDEP_SONY_INZONE_MOUSE_A);
+    info.is_bluetooth = 0; info.is_system_exclusive = 1;
+    ASSERT_TRUE(first_matching_variant_two_pass(&info) != (int)VAR_INDEP_SONY_INZONE_MOUSE_A);
+    info.is_system_exclusive = 0;
+
+    /* Zero collision: the other Sony rows (INZONE H9 II / Buds / Headset wildcard) must not
+     * claim the mouse collection. */
+    for (size_t i = 0; i < g_protocols_count; ++i) {
+        if (g_protocols[i].variant == VAR_INDEP_SONY_INZONE_BUDS ||
+            g_protocols[i].variant == VAR_INDEP_SONY_PULSE3D) {
+            ASSERT_EQ_INT(0, octans_proto_matches_iface(&g_protocols[i], &info));
+        }
+    }
+
+    /* The exact mouse rows must win over the 054C:FFFF "Sony INZONE Headset" wildcard. */
+    info.pid = 0x0FAFu;
+    int first = -1;
+    for (size_t i = 0; i < g_protocols_count; ++i) {
+        if (octans_proto_matches_iface(&g_protocols[i], &info)) {
+            first = (int)g_protocols[i].variant;
+            break;
+        }
+    }
+    ASSERT_EQ_INT((int)VAR_INDEP_SONY_INZONE_MOUSE_A, first);
+
+    /* The mouse rows are exact VID:PID entries (no wildcard) and keep the wired/dongle
+     * connection kinds apart. */
+    const proto_entry_t *wired = NULL;
+    const proto_entry_t *dongle = NULL;
+    for (size_t i = 0; i < g_protocols_count; ++i) {
+        if (g_protocols[i].variant != VAR_INDEP_SONY_INZONE_MOUSE_A) continue;
+        if (octans_dec16(g_protocols[i].pid, 2u) == 0x0FAEu) wired = &g_protocols[i];
+        if (octans_dec16(g_protocols[i].pid, 2u) == 0x0FAFu) dongle = &g_protocols[i];
+    }
+    ASSERT_TRUE(wired != NULL);
+    ASSERT_TRUE(dongle != NULL);
+    if (wired && dongle) {
+        ASSERT_EQ_INT(OCTANS_CONN_WIRED, wired->conn);
+        ASSERT_EQ_INT(OCTANS_CONN_DONGLE_24G, dongle->conn);
+        ASSERT_EQ_INT(2, wired->interface_num);
+        ASSERT_EQ_INT(2, dongle->interface_num);
+        ASSERT_EQ_INT(0x054C, octans_dec16(wired->vid, 1u));
+        ASSERT_EQ_INT(0x00, octans_dec8(wired->report_id, 5u));
+        /* Same table name -> the wired mouse and the dongle merge into one card. */
+        ASSERT_EQ_INT(0, strcmp(wired->name, dongle->name));
+        ASSERT_TRUE((wired->flags & PROTO_F_WIRED) != 0);
+    }
+}
+
 int main(void) {
     test_dav3_langtu_and_cloud_flight();
     test_delux_m900_and_cmk75();
@@ -9998,6 +10227,8 @@ int main(void) {
     test_v212_issues_batch();
     test_hi75_wired_no_flicker_and_k98_nibble();
     test_misiom_m720_and_atk_a9pro();
+
+    test_sony_inzone_mouse_a();
 
     printf("test_engine: %d/%d assertions passed\n",
            g_tests_run - g_tests_failed, g_tests_run);

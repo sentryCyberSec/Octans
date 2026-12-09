@@ -250,7 +250,9 @@ typedef enum octans_proto_variant {
     VAR_INDEP_NICEBOY_MW400,
     VAR_INDEP_FANTECH_RAIGOR,
     VAR_INDEP_8BITDO_ULT2,
-    VAR_KB_KEYCHRON_BEACON
+    VAR_KB_KEYCHRON_BEACON,
+    /* Sony INZONE Mouse-A (MSE-G500): "Protocol A" GET battery / charge / RF link. */
+    VAR_INDEP_SONY_INZONE_MOUSE_A
 } octans_proto_variant_t;
 
 enum {
@@ -2197,6 +2199,16 @@ const proto_entry_t g_protocols[] = {
     OCTANS_PROTO("Sony", "Sony INZONE Headset", 0x054C, 0xFFFF, 0xFF04, 0x0001, -1,
      OCTANS_DEV_HEADSET, OCTANS_CONN_DONGLE_24G, FAM_INDEP, VAR_INDEP_SONY_INZONE_BUDS,
      TX_OUTPUT_INTR, 0x02, 64, 0x02, CURVE_NONE, PROTO_F_DRAIN_FIRST),
+    /* Sony INZONE Mouse-A (MSE-G500) "Protocol A" (official INZONE Hub / INZONE Hub for Web):
+     * read-only GET battery / charge / RF link on the vendor collection of MI_02, report ID 0x00.
+     * 0x0FAE = mouse on the USB cable, 0x0FAF = 2.4G dongle. The usage page is checked in
+     * octans_proto_matches_iface() because Sony ships it on 0xFF00 / 0xFF90 / 0xFF04. */
+    OCTANS_PROTO("Sony", "Sony INZONE Mouse-A", 0x054C, 0x0FAE, 0xFF00, 0x0000, 2,
+     OCTANS_DEV_MOUSE, OCTANS_CONN_WIRED, FAM_INDEP, VAR_INDEP_SONY_INZONE_MOUSE_A,
+     TX_OUTPUT_REPORT, 0x00, 65, 0x00, CURVE_NONE, PROTO_F_DRAIN_FIRST | PROTO_F_WIRED | PROTO_F_FORCE_NAME),
+    OCTANS_PROTO("Sony", "Sony INZONE Mouse-A", 0x054C, 0x0FAF, 0xFF00, 0x0000, 2,
+     OCTANS_DEV_MOUSE, OCTANS_CONN_DONGLE_24G, FAM_INDEP, VAR_INDEP_SONY_INZONE_MOUSE_A,
+     TX_OUTPUT_REPORT, 0x00, 65, 0x00, CURVE_NONE, PROTO_F_DRAIN_FIRST | PROTO_F_FORCE_NAME),
     OCTANS_PROTO("Sony", "Sony PULSE 3D", 0x054C, 0x0D5E, 0xFF01, 0x0020, 3,
      OCTANS_DEV_HEADSET, OCTANS_CONN_DONGLE_24G, FAM_INDEP, VAR_INDEP_SONY_PULSE3D,
      TX_LISTEN, 0xB0, 8, 0xB0, CURVE_NONE, PROTO_F_PASSIVE_ONLY),

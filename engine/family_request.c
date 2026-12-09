@@ -3254,6 +3254,93 @@ int octans_proto_parse_sony_inzone_buds(const uint8_t *buf, size_t len, octans_p
     return 1;
 }
 
+/* ---- Sony INZONE Mouse-A (MSE-G500) — "Protocol A" (official INZONE Hub / INZONE Hub for Web) ----
+ *
+ * Wire framing (65-byte report, report ID 0x00):
+ *   [0] Report ID 0x00
+ *   [1] Command  (0xA0 GET / 0x20 SET / 0x99 NOTIFY)
+ *   [2] Index    (high byte of the 16-bit command id)
+ *   [3] Packet   (sub-index inside the payload)
+ *   [4] Length   (payload bytes that follow)
+ *   [5..] Payload
+ *
+ * The 16-bit command id is (Index << 8) | Command, so GET_CURRENT_BATTERY_INFO = 0x04A0,
+ * GET_WIRELESS_MOUSE_STATUS = 0x03A0 and GET_CHARGE_STATUS = 0x09A0.
+ *
+ * A reply must echo the command byte and the index byte of the pending request, carries the
+ * packet number in byte 3 (0 for a single-packet answer) and the payload length in byte 4
+ * (1 for every command used here). The payload byte 0 holds the value:
+ * battery 0..3, charge 0/1, RF link 0xCC (linked) / 0xDD (mouse off). */
+
+void octans_proto_build_sony_inzone_mouse(uint8_t out65[65], uint16_t cmd16) {
+    if (!out65) return;
+    memset(out65, 0, 65u);
+    out65[0] = 0x00u;                                  /* Report ID */
+    out65[1] = 0xA0u;                                  /* Command = GET */
+    out65[2] = (uint8_t)((cmd16 >> 8) & 0xFFu);        /* Index */
+    out65[3] = 0x00u;                                  /* Packet */
+    out65[4] = 0x00u;                                  /* Length = 0 (GET) */
+}
+
+int octans_proto_parse_sony_inzone_mouse(const uint8_t *buf, size_t len,
+                                         uint16_t expect_cmd16,
+                                         octans_proto_reading_t *out) {
+    if (!buf || !out) return 0;
+    const uint8_t *d = buf;
+    size_t n = len;
+    /* Report ID 0x00 is unusual on Win32: the reply may arrive as the 65-byte report
+     * (report ID byte first) or as the bare 64-byte payload. Accept both forms. */
+    if (n == 65u && buf[0] == 0x00u &&
+        (buf[1] == 0xA0u || buf[1] == 0x20u || buf[1] == 0x99u)) {
+        d = buf + 1;
+        n = 64u;
+    }
+    if (n < 5u) return 0;
+    if (d[0] != 0xA0u) return 0;                                   /* only GET replies */
+    if (d[1] != (uint8_t)((expect_cmd16 >> 8) & 0xFFu)) return 0;  /* index must echo */
+    if (d[2] != 0x00u) return 0;                                  /* single-packet reply only */
+    if (d[3] != 1u) return 0;                                     /* payload length */
+
+    switch (expect_cmd16) {
+    case 0x04A0u: {  /* GET_CURRENT_BATTERY_INFO: 4 coarse steps (0=Low .. 3=High). */
+        /* Official INZONE Hub for Web renders these four levels as 20% / 50% / 70% / 100%
+         * (the same buckets drive its batteryHoriz020/050/070 and batteryFull artwork),
+         * so the tray shows exactly what the vendor app shows. */
+        static const int kPct[4] = { 20, 50, 70, 100 };
+        if (d[4] > 3u) return 0;
+        out->battery_percent = (int8_t)kPct[d[4]];
+        out->is_estimated = 1;  /* the device only reports 4 levels */
+        if (out->power_state != OCTANS_PWR_CHARGING && out->power_state != OCTANS_PWR_FULL)
+            out->power_state = OCTANS_PWR_DISCHARGING;
+        out->valid = 1;
+        return 1;
+    }
+    case 0x09A0u: {  /* GET_CHARGE_STATUS: 0 = not charging, 1 = charging. */
+        if (d[4] > 1u) return 0;
+        if (d[4]) out->power_state = OCTANS_PWR_CHARGING;
+        else out->power_state = (out->battery_percent >= 100) ? OCTANS_PWR_FULL : OCTANS_PWR_DISCHARGING;
+        return 1;
+    }
+    case 0x03A0u: {  /* GET_WIRELESS_MOUSE_STATUS: 0xCC linked, 0xDD mouse off / out of range. */
+        if (d[4] == 0xCCu) {
+            out->link_online = 1;
+            out->offline = 0;
+            out->asleep = 0;
+            return 1;
+        }
+        if (d[4] == 0xDDu) {
+            out->link_online = 0;
+            out->offline = 1;
+            out->power_state = OCTANS_PWR_OFFLINE;
+            return 1;
+        }
+        return 0;
+    }
+    default:
+        return 0;
+    }
+}
+
 int octans_proto_parse_sony_pulse3d(const uint8_t *buf, size_t len, octans_proto_reading_t *out) {
     if (!buf || !out || len < 5u || buf[0] != 0xB0u) return 0;
     if ((buf[4] & 0x08u) == 0u) {
@@ -5772,6 +5859,21 @@ static int is_atk_phantom_8k_interface(const octans_hid_info_t *info) {
            info->feature_len == 0u;
 }
 
+/* Sony INZONE Mouse-A (MSE-G500) "Protocol A" lives on the vendor collection of the mouse
+ * (054C:0FAE) or its 2.4G dongle (054C:0FAF), at MI_02. Sony ships that collection on
+ * 0xFF00 / 0xFF90 / 0xFF04 depending on the firmware revision, so the usage page is
+ * validated here instead of being pinned by the table row. The standard mouse / keyboard
+ * sibling collections (UP 0x0001 / 0x0002) are rejected by the usage page check. */
+static int is_sony_inzone_mouse_iface(const octans_hid_info_t *info) {
+    if (!info || info->is_bluetooth || info->is_system_exclusive) return 0;
+    if (info->usage_page != 0xFF00u && info->usage_page != 0xFF90u &&
+        info->usage_page != 0xFF04u) return 0;
+    if (info->interface_num != 2) return 0;
+    if (info->input_len != 64u && info->input_len != 65u) return 0;
+    if (info->output_len != 64u && info->output_len != 65u) return 0;
+    return 1;
+}
+
 int octans_proto_matches_iface(const proto_entry_t *e, const octans_hid_info_t *info) {
     if (!e || !info) return 0;
     uint16_t vid = octans_dec16(e->vid, 1u);
@@ -5781,6 +5883,7 @@ int octans_proto_matches_iface(const proto_entry_t *e, const octans_hid_info_t *
     if (vid != 0xFFFFu && vid != info->vid) return 0;
     if (pid != 0xFFFFu && pid != info->pid) return 0;
     if (pid == 0xFFFFu && !info->is_bluetooth && octans_proto_skip_generic_iface(info)) return 0;
+    if (e->variant == VAR_INDEP_SONY_INZONE_MOUSE_A) return is_sony_inzone_mouse_iface(info);
     if (up != 0u && up != info->usage_page) return 0;
     if (u != 0u && u != info->usage) return 0;
     /* A HUB 2.0.0 VT3 V2: FF00:000E/0001 are firmware-update only. */
@@ -6938,6 +7041,51 @@ static int query_8bitdo_retro87(octans_hid_dev_t *dev, int dongle, octans_proto_
     octans_proto_build_8bitdo_retro87(0x0Au, req);
     return hid_query_tx_ctx(dev, 2, req, sizeof(req), 4, 160u, 11,
                             wrap_plain_parse, (void *)octans_proto_parse_8bitdo_retro87, out);
+}
+
+/* ---- Sony INZONE Mouse-A (MSE-G500) live queries ---- */
+
+static int parse_sony_inzone_mouse_reply(const uint8_t *buf, size_t len, void *ctx,
+                                         octans_proto_reading_t *out) {
+    uint16_t cmd = ctx ? *(const uint16_t *)ctx : 0u;
+    return octans_proto_parse_sony_inzone_mouse(buf, len, cmd, out);
+}
+
+/* "Protocol A" GET exchange on the MI_02 vendor collection. The device answers on the
+ * interrupt-in pipe, so the reply is read with ReadFile after the output report was sent.
+ * Windows exposes the collection either as a 65-byte report (report ID byte first) or as
+ * a bare 64-byte payload; both are handled. */
+static int sony_inzone_mouse_get(octans_hid_dev_t *dev, size_t olen, uint16_t cmd,
+                                 octans_proto_reading_t *out) {
+    uint8_t frame[65], req[65];
+    uint16_t expect = cmd;
+    octans_proto_build_sony_inzone_mouse(frame, cmd);
+    if (olen > sizeof(req)) olen = sizeof(req);
+    memset(req, 0, sizeof(req));
+    /* The report ID byte only exists when the collection reports 65-byte reports. */
+    size_t doff = (olen >= 65u) ? 1u : 0u;
+    memcpy(req + doff, frame + 1u, olen - doff);
+    return hid_query_tx_ctx(dev, 0, req, olen, 3, 220u, 5,
+                            parse_sony_inzone_mouse_reply, &expect, out);
+}
+
+/* The official INZONE Hub reads the RF link state only on the 2.4G dongle: the mouse on
+ * the USB cable (054C:0FAE) answers over USB and would report 0xDD, so the wired row must
+ * never treat the link state as "offline". A failed RF query is not fatal (the official app
+ * falls back to "disconnected" and keeps polling the battery), so only a confirmed 0xDD
+ * stops the query. */
+static int query_sony_inzone_mouse(octans_hid_dev_t *dev, int wireless, octans_proto_reading_t *out) {
+    size_t olen = (dev->output_len >= 65u) ? 65u : 64u;
+
+    if (wireless) {
+        if (sony_inzone_mouse_get(dev, olen, 0x03A0u, out) && out->offline) {
+            return 1;  /* mouse powered off / out of range: never show a stale level */
+        }
+    }
+    if (!sony_inzone_mouse_get(dev, olen, 0x04A0u, out)) return 0;
+    /* The charge flag refines the power state of the level we just read. */
+    (void)sony_inzone_mouse_get(dev, olen, 0x09A0u, out);
+    return 1;
 }
 
 /* Base stations answer 02 02 [len] [value]; status 01 means the command was refused. */
@@ -9541,6 +9689,10 @@ static int run_feature_or_output_live(const proto_entry_t *e,
                 octans_proto_build_sony_inzone(seq, req);
                 ok = hid_query_out_parse(&dev, req, olen, 6, 180u, 16, octans_proto_parse_sony_inzone_buds, out);
             }
+        } else if (e->variant == VAR_INDEP_SONY_INZONE_MOUSE_A &&
+                   (dev.output_len == 64u || dev.output_len == 65u) &&
+                   (dev.input_len == 64u || dev.input_len == 65u) && dev.can_read) {
+            ok = query_sony_inzone_mouse(&dev, e->conn == OCTANS_CONN_DONGLE_24G, out);
         } else if (e->variant == VAR_INDEP_DARKRIM_SHADOW && dev.output_len >= 64u && dev.can_read) {
             static const uint8_t dr_cmd[13] = {
                 0xFE, 0x03, 0x10, 0x00, 0x01, 0x00, 0x01, 0x02, 0x00, 0x01, 0x00, 0x9B, 0x15
@@ -10052,7 +10204,7 @@ int octans_proto_query_iface_ex(const proto_entry_t *e,
          e->variant == VAR_INDEP_ASTRO_LEGACY || e->variant == VAR_INDEP_MSI_GM41 ||
          e->variant == VAR_INDEP_MCHOSE_BLK || e->variant == VAR_INDEP_AULA_A7PRO ||
          e->variant == VAR_INDEP_NICEBOY_MW400 || e->variant == VAR_INDEP_FANTECH_RAIGOR ||
-         e->variant == VAR_INDEP_8BITDO_ULT2) &&
+         e->variant == VAR_INDEP_8BITDO_ULT2 || e->variant == VAR_INDEP_SONY_INZONE_MOUSE_A) &&
         !octans_proto_matches_iface(e, info)) return 0;
     /* Auto-discovery can call the old template directly after the exact query
      * times out. Do not report the PHANTOM's ACK as a battery reading. */

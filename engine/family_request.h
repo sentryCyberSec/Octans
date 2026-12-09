@@ -254,6 +254,14 @@ int octans_proto_parse_lenovo_m6x(const uint8_t *buf, size_t len, octans_proto_r
 void octans_proto_build_lenovo_m6x_pro(uint8_t out33[33]);
 void octans_proto_build_sony_inzone(uint8_t seq, uint8_t out64[64]);
 int octans_proto_parse_sony_inzone_buds(const uint8_t *buf, size_t len, octans_proto_reading_t *out);
+/** Sony INZONE Mouse-A (MSE-G500) "Protocol A": build a 65-byte GET request.
+ *  cmd16 is (Index << 8) | Command, e.g. 0x04A0 = GET_CURRENT_BATTERY_INFO. */
+void octans_proto_build_sony_inzone_mouse(uint8_t out65[65], uint16_t cmd16);
+/** Sony INZONE Mouse-A "Protocol A": parse one reply for the pending command.
+ *  expect_cmd16 must be 0x04A0 (battery), 0x09A0 (charge) or 0x03A0 (RF link). */
+int octans_proto_parse_sony_inzone_mouse(const uint8_t *buf, size_t len,
+                                         uint16_t expect_cmd16,
+                                         octans_proto_reading_t *out);
 int octans_proto_parse_sony_pulse3d(const uint8_t *buf, size_t len, octans_proto_reading_t *out);
 void octans_proto_build_epos_h3pro(int is_wired, uint8_t out107[107]);
 int octans_proto_parse_epos_h3pro(const uint8_t *buf, size_t len, int is_wired, octans_proto_reading_t *out);
