@@ -7154,9 +7154,9 @@ static int sony_inzone_mouse_get(octans_hid_dev_t *dev, size_t olen, uint16_t cm
         for (int i = 0; i < reads; ++i) {
             int n = octans_hid_read_input(dev, resp, sizeof(resp), tms);
             if (n <= 0) continue;
-            if (debug_log && n >= 5) {
-                fprintf(stderr, "[octans] sony mouse: %d byte(s) %02X %02X %02X %02X %02X\n",
-                        n, resp[0], resp[1], resp[2], resp[3], resp[4]);
+            if (debug_log && n >= 6) {
+                fprintf(stderr, "[octans] sony mouse: %d byte(s) %02X %02X %02X %02X %02X %02X\n",
+                        n, resp[0], resp[1], resp[2], resp[3], resp[4], resp[5]);
             }
             if (octans_proto_parse_sony_inzone_mouse_notify(resp, (size_t)n, out)) continue;
             if (octans_proto_parse_sony_inzone_mouse(resp, (size_t)n, expect, out)) return 1;
