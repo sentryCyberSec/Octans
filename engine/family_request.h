@@ -262,6 +262,11 @@ void octans_proto_build_sony_inzone_mouse(uint8_t out65[65], uint16_t cmd16);
 int octans_proto_parse_sony_inzone_mouse(const uint8_t *buf, size_t len,
                                          uint16_t expect_cmd16,
                                          octans_proto_reading_t *out);
+/** Sony INZONE Mouse-A "Protocol A": recognise the official "fail report"
+ *  (payload length 3, payload starts with 0xEC 0xFA). index_out / code_out receive the
+ *  index the device refused and the official error code (0..4). */
+int octans_proto_parse_sony_inzone_mouse_fail(const uint8_t *buf, size_t len,
+                                               uint8_t *index_out, uint8_t *code_out);
 /** Sony INZONE Mouse-A "Protocol A": parse one unsolicited notification (0x99).
  *  The mouse pushes the RF link (index 1), the charge state (index 2) and the battery
  *  level (index 3) on its own; those frames carry the same payload as the GET answers. */

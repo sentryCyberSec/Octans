@@ -10205,14 +10205,32 @@ static void test_sony_inzone_mouse_a(void) {
     octans_reading_init(&r);
     ASSERT_EQ_INT(0, octans_proto_parse_sony_inzone_mouse_notify(NULL, 0u, &r));
 
-    /* ---- 8. The device refuses a request (0xEC 0xFA) -> no battery level ---- */
+    /* ---- 8. The device refuses a request (official fail report 0xEC 0xFA) ---- */
+    /* This is the frame the real hardware sends: the command byte is 0x00 (not a valid
+     * command), the index echoes the request and the payload is EC FA <error code>. */
     memset(rep, 0, sizeof(rep));
-    rep[0] = 0x00u; rep[1] = 0xA0u; rep[2] = 0x04u; rep[3] = 0x00u; rep[4] = 0x03u;
-    rep[5] = 0xECu; rep[6] = 0xFAu; rep[7] = 0x01u;
+    rep[0] = 0x00u; rep[1] = 0x00u; rep[2] = 0x04u; rep[3] = 0x00u; rep[4] = 0x03u;
+    rep[5] = 0xECu; rep[6] = 0xFAu; rep[7] = 0x02u;
+    uint8_t fidx = 0xFFu, fcode = 0xFFu;
+    ASSERT_EQ_INT(1, octans_proto_parse_sony_inzone_mouse_fail(rep, sizeof(rep), &fidx, &fcode));
+    ASSERT_EQ_INT(0x04, fidx);   /* index 4 = current battery info */
+    ASSERT_EQ_INT(0x02, fcode);  /* official error code 2 = index content */
+    /* It is never a battery level and never a notification. */
     octans_reading_init(&r);
     ASSERT_EQ_INT(0, octans_proto_parse_sony_inzone_mouse(rep, sizeof(rep), 0x04A0u, &r));
     ASSERT_EQ_INT(0, r.valid);
     ASSERT_EQ_INT(-1, r.battery_percent);
+    ASSERT_EQ_INT(0, octans_proto_parse_sony_inzone_mouse_notify(rep, sizeof(rep), &r));
+    ASSERT_EQ_INT(0, r.valid);
+    /* The bare 64-byte payload is recognised as well. */
+    fidx = 0xFFu; fcode = 0xFFu;
+    ASSERT_EQ_INT(1, octans_proto_parse_sony_inzone_mouse_fail(rep + 1, 64u, &fidx, &fcode));
+    ASSERT_EQ_INT(0x04, fidx);
+    ASSERT_EQ_INT(0x02, fcode);
+    /* A normal answer is never a fail report. */
+    memset(rep, 0, sizeof(rep));
+    rep[0] = 0x00u; rep[1] = 0xA0u; rep[2] = 0x04u; rep[3] = 0x00u; rep[4] = 0x01u; rep[5] = 0x03u;
+    ASSERT_EQ_INT(0, octans_proto_parse_sony_inzone_mouse_fail(rep, sizeof(rep), &fidx, &fcode));
 
     /* ---- 9. Broad scan must never probe the Mouse-A collection ---- */
     memset(&info, 0, sizeof(info));

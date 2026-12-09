@@ -3298,6 +3298,25 @@ static int sony_inzone_mouse_apply_level(uint8_t lvl, octans_proto_reading_t *ou
     return 1;
 }
 
+/* The official app recognises a "fail report": the payload length is 3 and the payload
+ * starts with 0xEC 0xFA. The third payload byte is the error code (0 = command content,
+ * 1 = key content, 2 = index content, 3 = length content, 4 = data content). The mouse
+ * emits such a frame on its own (the command byte is 0x00, which is not a valid command),
+ * so the official app drops it as well - but it must never be read as a battery level. */
+int octans_proto_parse_sony_inzone_mouse_fail(const uint8_t *buf, size_t len,
+                                               uint8_t *index_out, uint8_t *code_out) {
+    if (!buf) return 0;
+    const uint8_t *d = buf;
+    size_t n = len;
+    if (n == 65u && buf[0] == 0x00u) { d = buf + 1; n = 64u; }
+    if (n < 7u) return 0;
+    if (d[3] != 3u) return 0;                 /* payload length */
+    if (d[4] != 0xECu || d[5] != 0xFAu) return 0;
+    if (index_out) *index_out = d[1];
+    if (code_out) *code_out = d[6];
+    return 1;
+}
+
 int octans_proto_parse_sony_inzone_mouse(const uint8_t *buf, size_t len,
                                          uint16_t expect_cmd16,
                                          octans_proto_reading_t *out) {
@@ -7170,6 +7189,16 @@ static int sony_inzone_mouse_get(octans_hid_dev_t *dev, size_t olen, uint16_t cm
             if (debug_log && n >= 6) {
                 fprintf(stderr, "[octans] sony mouse: %d byte(s) %02X %02X %02X %02X %02X %02X\n",
                         n, resp[0], resp[1], resp[2], resp[3], resp[4], resp[5]);
+            }
+            uint8_t fidx = 0, fcode = 0;
+            if (octans_proto_parse_sony_inzone_mouse_fail(resp, (size_t)n, &fidx, &fcode)) {
+                /* The device refused something on its own. The official app drops such a
+                 * frame as well, but it must never be taken for a battery level. */
+                if (debug_log) {
+                    fprintf(stderr, "[octans] sony mouse: device refused index %02X (error %u)\n",
+                            fidx, (unsigned)fcode);
+                }
+                continue;
             }
             if (octans_proto_parse_sony_inzone_mouse_notify(resp, (size_t)n, out)) continue;
             if (octans_proto_parse_sony_inzone_mouse(resp, (size_t)n, expect, out)) return 1;
