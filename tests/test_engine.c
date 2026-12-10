@@ -10255,6 +10255,45 @@ static void test_sony_inzone_mouse_a(void) {
     info.usage_page = 0x0001u; info.usage = 0x0002u; info.interface_num = 0;
     info.input_len = 9u; info.output_len = 0u;
     ASSERT_EQ_INT(0, octans_proto_skip_generic_iface(&info));
+
+    /* ---- 10. The RF byte must not decide whether the mouse is reachable ----
+     * Real hardware: the dongle answers 0xDD ("disconnection") while the mouse merely
+     * sits still - its radio naps and wakes up on the next movement. The official app
+     * therefore asks for the battery unconditionally and keeps the previous value when
+     * that query fails, so the RF byte may never turn a reachable mouse into "offline". */
+    octans_reading_init(&r);
+    r.offline = 1;
+    r.power_state = OCTANS_PWR_OFFLINE;
+    octans_proto_sony_inzone_mouse_settle_link(1, 1, &r);
+    ASSERT_EQ_INT(0, r.offline);                     /* the level proves it is reachable */
+    ASSERT_EQ_INT(OCTANS_PWR_UNKNOWN, r.power_state);
+
+    /* A level also wins over a stale "offline" left over by a notification. */
+    octans_reading_init(&r);
+    r.offline = 1;
+    r.power_state = OCTANS_PWR_OFFLINE;
+    r.battery_percent = 100;
+    r.valid = 1;
+    octans_proto_sony_inzone_mouse_settle_link(0, 1, &r);
+    ASSERT_EQ_INT(0, r.offline);
+    ASSERT_EQ_INT(100, r.battery_percent);
+
+    /* Without a level an unlinked mouse really is gone: report "offline" (never a stale
+     * percentage) so the card can drop the value. */
+    octans_reading_init(&r);
+    octans_proto_sony_inzone_mouse_settle_link(1, 0, &r);
+    ASSERT_EQ_INT(1, r.offline);
+    ASSERT_EQ_INT(OCTANS_PWR_OFFLINE, r.power_state);
+    ASSERT_EQ_INT(-1, r.battery_percent);
+
+    /* Linked but silent: the state is left alone (the caller reports nothing). */
+    octans_reading_init(&r);
+    octans_proto_sony_inzone_mouse_settle_link(0, 0, &r);
+    ASSERT_EQ_INT(0, r.offline);
+    ASSERT_EQ_INT(OCTANS_PWR_UNKNOWN, r.power_state);
+
+    /* A NULL reading is ignored. */
+    octans_proto_sony_inzone_mouse_settle_link(1, 0, NULL);
 }
 
 int main(void) {

@@ -7210,6 +7210,29 @@ static int sony_inzone_mouse_get(octans_hid_dev_t *dev, size_t olen, uint16_t cm
     return 0;
 }
 
+/* The dongle's RF query answers 0xCC ("connection") while the mouse is talking and 0xDD
+ * ("disconnection") while it is not. The mouse only talks while it is being used, so 0xDD
+ * shows up both when the mouse is powered off and when it merely sits still (its radio
+ * naps and wakes up on the next movement). The official app therefore asks for the battery
+ * unconditionally and keeps the previous value when that query fails - it never lets the
+ * RF byte decide whether the mouse is gone.
+ * A battery level that came back proves the mouse is reachable, so the link state must not
+ * turn the reading into "offline". Without a level an unlinked mouse really is gone and
+ * the card may show "offline" - but never a stale percentage. */
+void octans_proto_sony_inzone_mouse_settle_link(int rf_unlinked, int level_answered,
+                                                octans_proto_reading_t *out) {
+    if (!out) return;
+    if (level_answered) {
+        out->offline = 0;
+        if (out->power_state == OCTANS_PWR_OFFLINE) out->power_state = OCTANS_PWR_UNKNOWN;
+        return;
+    }
+    if (rf_unlinked) {
+        out->offline = 1;
+        out->power_state = OCTANS_PWR_OFFLINE;
+    }
+}
+
 /* The official INZONE Hub reads the RF link state only on the 2.4G dongle: the mouse on
  * the USB cable (054C:0FAE) answers over USB and would report 0xDD, so the wired row must
  * never treat the link state as "offline". A failed RF query is not fatal (the official app
@@ -7219,23 +7242,28 @@ static int query_sony_inzone_mouse(octans_hid_dev_t *dev, int wireless,
                                    octans_proto_reading_t *out, int debug_log) {
     size_t olen = (dev->output_len >= 65u) ? 65u : 64u;
     int have_level = 0;
+    int rf_unlinked = 0;
 
     if (wireless) {
         int got = sony_inzone_mouse_get(dev, olen, 0x03A0u, out, 2, 250u, 0, debug_log);
-        if (got && out->offline) {
-            return 1;  /* mouse powered off / out of range: never show a stale level */
-        }
+        if (got && out->offline) rf_unlinked = 1;
     }
+    /* The official app asks for the battery even when the RF byte says "disconnection":
+     * the mouse may be napping but still reachable, and only the answer settles it. */
     if (sony_inzone_mouse_get(dev, olen, 0x04A0u, out, 3, 300u, 1, debug_log)) {
         have_level = 1;
     } else if (out->battery_percent >= 0) {
         have_level = 1;  /* the level arrived as a notification instead of an answer */
     }
+    octans_proto_sony_inzone_mouse_settle_link(rf_unlinked, have_level, out);
     if (have_level) {
         /* The charge flag refines the power state of the level we just read. */
         (void)sony_inzone_mouse_get(dev, olen, 0x09A0u, out, 2, 250u, 0, debug_log);
+        return 1;
     }
-    return have_level;
+    /* Nothing answered while the dongle reported the mouse as unlinked: report it so the
+     * card can drop to "offline" instead of staying on a stale percentage. */
+    return rf_unlinked ? 1 : 0;
 }
 
 /* Base stations answer 02 02 [len] [value]; status 01 means the command was refused. */

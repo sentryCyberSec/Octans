@@ -272,6 +272,17 @@ int octans_proto_parse_sony_inzone_mouse_fail(const uint8_t *buf, size_t len,
  *  level (index 3) on its own; those frames carry the same payload as the GET answers. */
 int octans_proto_parse_sony_inzone_mouse_notify(const uint8_t *buf, size_t len,
                                                 octans_proto_reading_t *out);
+/** Sony INZONE Mouse-A "Protocol A": settle the link state after the queries.
+ *  The dongle answers the RF query with 0xCC ("connection") while the mouse is talking and
+ *  0xDD ("disconnection") while it is not - which happens both when the mouse is powered
+ *  off and when it merely sits still (its radio naps and wakes up on the next movement).
+ *  The official app therefore never trusts that byte for the battery: it asks for the
+ *  battery unconditionally and keeps the previous value when the query fails.
+ *  rf_unlinked: the dongle answered 0xDD.  level_answered: a battery level came back.
+ *  A level proves the mouse is reachable, so the link state must not turn the reading
+ *  into "offline"; without a level an unlinked mouse really is gone. */
+void octans_proto_sony_inzone_mouse_settle_link(int rf_unlinked, int level_answered,
+                                                octans_proto_reading_t *out);
 int octans_proto_parse_sony_pulse3d(const uint8_t *buf, size_t len, octans_proto_reading_t *out);
 void octans_proto_build_epos_h3pro(int is_wired, uint8_t out107[107]);
 int octans_proto_parse_epos_h3pro(const uint8_t *buf, size_t len, int is_wired, octans_proto_reading_t *out);
